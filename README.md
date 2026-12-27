@@ -5,11 +5,13 @@
 ## Features
 
 - **Offline Encrypted Database**: Local SQLite storage encrypted with **SQLCipher (AES-256)** and keys stored in Android Keystore / iOS Keychain (`flutter_secure_storage`).
-- **App Lock**: 4-digit in-app passcode plus native biometric authentication (**Face ID / Touch ID** on iOS, **BiometricPrompt** on Android) with automatic lock on background/resume.
+- **App Lock & Privacy**: 4-digit in-app passcode plus native biometric authentication (**Face ID / Touch ID** on iOS, **BiometricPrompt** on Android) with a **30-second idle auto-lock**, plus independent privacy masks (Net Worth hidden by default and requires authentication to reveal; Expenses visible by default).
+- **Expense Tracking**: Default landing screen for daily expenses with customizable categories (pre-seeded with Food, Rent, Shopping, Entertainment, Travel, Bills & Utilities, Health, Other), monthly breakdown charts, and 6-month spending trends.
 - **Net Worth Tracking**: Track assets and liabilities, record periodic snapshots, and view trends over time.
 - **Encrypted Backup & Export**:
+  - **Automatic Weekly Local Backup**: Saves an AES-256-GCM encrypted backup once every 7 days and deletes previous auto-backup files so only the latest remains.
   - Export and restore password-protected **AES-256-GCM / PBKDF2** encrypted JSON backups (`.vledger.json`).
-  - Export plain **CSV** (`vaultledger_export.csv`) with formula-injection escaping.
+  - Export plain **CSV** (`vaultledger_export.csv` for net worth, `vaultledger_expenses.csv` for expenses) with formula-injection escaping.
 
 ## Test Builds
 

@@ -47,15 +47,54 @@ class AppSettings extends Table {
   TextColumn get baseCurrency => text().withDefault(const Constant('INR'))();
   BoolColumn get biometricLockEnabled => boolean().withDefault(const Constant(true))();
   BoolColumn get privacyMaskEnabled => boolean().withDefault(const Constant(false))();
+  BoolColumn get hideNetWorthByDefault => boolean().withDefault(const Constant(true))();
+  BoolColumn get hideExpensesByDefault => boolean().withDefault(const Constant(false))();
+  BoolColumn get autoBackupEnabled => boolean().withDefault(const Constant(true))();
+  DateTimeColumn get lastAutoBackupAt => dateTime().nullable()();
   BoolColumn get onboardingCompleted => boolean().withDefault(const Constant(false))();
 
   @override
   Set<Column> get primaryKey => {id};
 }
 
-@DriftDatabase(tables: [Accounts, Snapshots, SnapshotEntries, AppSettings])
+class ExpenseCategories extends Table {
+  IntColumn get id => integer().autoIncrement()();
+  TextColumn get name => text().withLength(min: 1, max: 40)();
+  TextColumn get iconKey => text()();
+  IntColumn get colorValue => integer()();
+  IntColumn get sortOrder => integer().withDefault(const Constant(0))();
+  BoolColumn get isArchived => boolean().withDefault(const Constant(false))();
+}
+
+class Expenses extends Table {
+  IntColumn get id => integer().autoIncrement()();
+  IntColumn get categoryId => integer().references(ExpenseCategories, #id)();
+  TextColumn get title => text().withLength(min: 1, max: 120)();
+  IntColumn get amount => integer()();
+  DateTimeColumn get expenseDate => dateTime()();
+  TextColumn get notes => text().nullable()();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+}
+
+@DriftDatabase(
+  tables: [Accounts, Snapshots, SnapshotEntries, AppSettings, ExpenseCategories, Expenses],
+)
 class AppDatabase extends _$AppDatabase {
   AppDatabase._(super.e);
+
+  /// Constructor for unit tests using an in-memory Drift executor.
+  AppDatabase.forTesting(super.e);
+
+  static const List<({String name, String iconKey, int colorValue})> defaultExpenseCategories = [
+    (name: 'Food', iconKey: 'restaurant', colorValue: 0xFF0D9488),
+    (name: 'Rent', iconKey: 'home', colorValue: 0xFF2563EB),
+    (name: 'Shopping', iconKey: 'shopping_bag', colorValue: 0xFF7C3AED),
+    (name: 'Entertainment', iconKey: 'movie', colorValue: 0xFFDB2777),
+    (name: 'Travel', iconKey: 'flight', colorValue: 0xFFD97706),
+    (name: 'Bills & Utilities', iconKey: 'receipt_long', colorValue: 0xFF0284C7),
+    (name: 'Health', iconKey: 'medical_services', colorValue: 0xFF059669),
+    (name: 'Other', iconKey: 'category', colorValue: 0xFF64748B),
+  ];
 
   static void _configureNativeSqlite() {
     if (Platform.isAndroid) {
@@ -174,17 +213,58 @@ class AppDatabase extends _$AppDatabase {
 
     final db = AppDatabase._(executor);
     await db.ensureDefaultSettings();
+    await db.ensureDefaultExpenseCategories();
     return db;
   }
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 3;
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+        onCreate: (m) async {
+          await m.createAll();
+          await ensureDefaultExpenseCategories();
+        },
+        onUpgrade: (m, from, to) async {
+          if (from < 2) {
+            await m.createTable(expenseCategories);
+            await m.createTable(expenses);
+            await ensureDefaultExpenseCategories();
+          }
+          if (from < 3) {
+            await m.addColumn(appSettings, appSettings.hideNetWorthByDefault);
+            await m.addColumn(appSettings, appSettings.hideExpensesByDefault);
+            await m.addColumn(appSettings, appSettings.autoBackupEnabled);
+            await m.addColumn(appSettings, appSettings.lastAutoBackupAt);
+          }
+        },
+      );
 
   Future<void> ensureDefaultSettings() async {
     final row = await (select(appSettings)..where((t) => t.id.equals(1))).getSingleOrNull();
     if (row == null) {
       await into(appSettings).insert(const AppSettingsCompanion(id: Value(1)));
     }
+  }
+
+  Future<void> ensureDefaultExpenseCategories() async {
+    final existing = await (select(expenseCategories)..limit(1)).get();
+    if (existing.isNotEmpty) return;
+    await batch((b) {
+      b.insertAll(
+        expenseCategories,
+        [
+          for (var i = 0; i < defaultExpenseCategories.length; i++)
+            ExpenseCategoriesCompanion.insert(
+              name: defaultExpenseCategories[i].name,
+              iconKey: defaultExpenseCategories[i].iconKey,
+              colorValue: defaultExpenseCategories[i].colorValue,
+              sortOrder: Value(i),
+            ),
+        ],
+      );
+    });
   }
 
   Stream<AppSetting> watchSettings() =>
@@ -266,19 +346,62 @@ class AppDatabase extends _$AppDatabase {
   Future<void> deleteSnapshot(int snapshotId) =>
       (delete(snapshots)..where((t) => t.id.equals(snapshotId))).go();
 
+  Stream<List<ExpenseCategory>> watchExpenseCategories() => (select(expenseCategories)
+        ..orderBy([
+          (t) => OrderingTerm.asc(t.isArchived),
+          (t) => OrderingTerm.asc(t.sortOrder),
+          (t) => OrderingTerm.asc(t.id),
+        ]))
+      .watch();
+
+  Future<int> saveExpenseCategory(ExpenseCategoriesCompanion entry) =>
+      into(expenseCategories).insertOnConflictUpdate(entry);
+
+  Future<void> removeOrArchiveExpenseCategory(int categoryId) async {
+    final used = await (select(expenses)
+          ..where((t) => t.categoryId.equals(categoryId))
+          ..limit(1))
+        .get();
+    if (used.isNotEmpty) {
+      await (update(expenseCategories)..where((t) => t.id.equals(categoryId)))
+          .write(const ExpenseCategoriesCompanion(isArchived: Value(true)));
+    } else {
+      await (delete(expenseCategories)..where((t) => t.id.equals(categoryId))).go();
+    }
+  }
+
+  Stream<List<Expense>> watchExpensesDesc() => (select(expenses)
+        ..orderBy([
+          (t) => OrderingTerm.desc(t.expenseDate),
+          (t) => OrderingTerm.desc(t.id),
+        ]))
+      .watch();
+
+  Future<int> saveExpense(ExpensesCompanion entry) =>
+      into(expenses).insertOnConflictUpdate(entry);
+
+  Future<void> deleteExpense(int expenseId) =>
+      (delete(expenses)..where((t) => t.id.equals(expenseId))).go();
+
   Future<Map<String, dynamic>> exportRawMap() async {
     final s = await (select(appSettings)..where((t) => t.id.equals(1))).getSingle();
     final accts = await select(accounts).get();
     final snaps = await select(snapshots).get();
     final ents = await select(snapshotEntries).get();
+    final expCats = await select(expenseCategories).get();
+    final exps = await select(expenses).get();
 
     return {
-      'schema_version': 1,
+      'schema_version': 3,
       'exported_at': DateTime.now().millisecondsSinceEpoch,
       'app_settings': {
         'base_currency': s.baseCurrency,
         'biometric_lock_enabled': s.biometricLockEnabled,
         'privacy_mask_enabled': s.privacyMaskEnabled,
+        'hide_net_worth_by_default': s.hideNetWorthByDefault,
+        'hide_expenses_by_default': s.hideExpensesByDefault,
+        'auto_backup_enabled': s.autoBackupEnabled,
+        'last_auto_backup_at': s.lastAutoBackupAt?.millisecondsSinceEpoch,
       },
       'accounts': accts
           .map((a) => {
@@ -311,7 +434,36 @@ class AppDatabase extends _$AppDatabase {
                 'invested_principal': e.investedPrincipal,
               })
           .toList(),
+      'expense_categories': expCats
+          .map((c) => {
+                'id': c.id,
+                'name': c.name,
+                'icon_key': c.iconKey,
+                'color_value': c.colorValue,
+                'sort_order': c.sortOrder,
+                'is_archived': c.isArchived,
+              })
+          .toList(),
+      'expenses': exps
+          .map((ex) => {
+                'id': ex.id,
+                'category_id': ex.categoryId,
+                'title': ex.title,
+                'amount': ex.amount,
+                'expense_date': ex.expenseDate.millisecondsSinceEpoch,
+                'notes': ex.notes,
+                'created_at': ex.createdAt.millisecondsSinceEpoch,
+              })
+          .toList(),
     };
+  }
+
+  String _escapeCsv(String v) {
+    var safe = v;
+    if (safe.isNotEmpty && '=+-@\t\r'.contains(safe[0])) safe = "'$safe";
+    return (safe.contains(',') || safe.contains('"') || safe.contains('\n'))
+        ? '"${safe.replaceAll('"', '""')}"'
+        : safe;
   }
 
   Future<String> exportPlainCsv() async {
@@ -329,14 +481,6 @@ class AppDatabase extends _$AppDatabase {
     final buf = StringBuffer()
       ..writeln('snapshot_date,currency,account_name,type,category,is_liquid,balance_minor,balance_formatted,net_worth_minor,liquid_net_worth_minor,notes');
 
-    String esc(String v) {
-      var safe = v;
-      if (safe.isNotEmpty && '=+-@\t\r'.contains(safe[0])) safe = "'$safe";
-      return (safe.contains(',') || safe.contains('"') || safe.contains('\n'))
-          ? '"${safe.replaceAll('"', '""')}"'
-          : safe;
-    }
-
     for (final snap in snaps) {
       final dateStr = fmt.format(snap.snapshotDate);
       for (final e in bySnap[snap.id] ?? const <SnapshotEntry>[]) {
@@ -344,23 +488,55 @@ class AppDatabase extends _$AppDatabase {
         buf.writeln([
           dateStr,
           currency.code,
-          esc(a?.name ?? 'Account #${e.accountId}'),
+          _escapeCsv(a?.name ?? 'Account #${e.accountId}'),
           a?.type ?? '',
           a?.category ?? '',
           '${a?.isLiquid ?? false}',
           '${e.balance}',
-          esc(MoneyFormatter.format(e.balance, currency)),
+          _escapeCsv(MoneyFormatter.format(e.balance, currency)),
           '${snap.netWorth}',
           '${snap.liquidNetWorth}',
-          esc(snap.notes ?? ''),
+          _escapeCsv(snap.notes ?? ''),
         ].join(','));
       }
     }
     return buf.toString();
   }
 
+  Future<String> exportExpensesCsv() async {
+    final s = await (select(appSettings)..where((t) => t.id.equals(1))).getSingle();
+    final currency = CurrencySpec.fromCode(s.baseCurrency);
+    final cats = {for (final c in await select(expenseCategories).get()) c.id: c};
+    final exps = await (select(expenses)
+          ..orderBy([
+            (t) => OrderingTerm.asc(t.expenseDate),
+            (t) => OrderingTerm.asc(t.id),
+          ]))
+        .get();
+
+    final fmt = DateFormat('yyyy-MM-dd');
+    final buf = StringBuffer()
+      ..writeln('expense_date,currency,category,title,amount_minor,amount_formatted,notes');
+
+    for (final ex in exps) {
+      final cat = cats[ex.categoryId];
+      buf.writeln([
+        fmt.format(ex.expenseDate),
+        currency.code,
+        _escapeCsv(cat?.name ?? 'Category #${ex.categoryId}'),
+        _escapeCsv(ex.title),
+        '${ex.amount}',
+        _escapeCsv(MoneyFormatter.format(ex.amount, currency)),
+        _escapeCsv(ex.notes ?? ''),
+      ].join(','));
+    }
+    return buf.toString();
+  }
+
   Future<void> restoreFromRawMap(Map<String, dynamic> data) async {
     await transaction(() async {
+      await delete(expenses).go();
+      await delete(expenseCategories).go();
       await delete(snapshotEntries).go();
       await delete(snapshots).go();
       await delete(accounts).go();
@@ -368,6 +544,10 @@ class AppDatabase extends _$AppDatabase {
       final acctRows = (data['accounts'] as List).cast<Map<String, dynamic>>();
       final snapRows = (data['snapshots'] as List).cast<Map<String, dynamic>>();
       final entryRows = (data['snapshot_entries'] as List).cast<Map<String, dynamic>>();
+      final expCatRows = ((data['expense_categories'] as List?) ?? const [])
+          .cast<Map<String, dynamic>>();
+      final expRows = ((data['expenses'] as List?) ?? const [])
+          .cast<Map<String, dynamic>>();
 
       await batch((b) {
         b.insertAll(
@@ -404,13 +584,51 @@ class AppDatabase extends _$AppDatabase {
                 investedPrincipal: Value(e['invested_principal'] as int?),
               )),
         );
+        if (expCatRows.isNotEmpty) {
+          b.insertAll(
+            expenseCategories,
+            expCatRows.map((c) => ExpenseCategoriesCompanion(
+                  id: Value(c['id'] as int),
+                  name: Value(c['name'] as String),
+                  iconKey: Value(c['icon_key'] as String),
+                  colorValue: Value(c['color_value'] as int),
+                  sortOrder: Value((c['sort_order'] as int?) ?? 0),
+                  isArchived: Value((c['is_archived'] as bool?) ?? false),
+                )),
+          );
+        }
+        if (expRows.isNotEmpty) {
+          b.insertAll(
+            expenses,
+            expRows.map((ex) => ExpensesCompanion(
+                  id: Value(ex['id'] as int),
+                  categoryId: Value(ex['category_id'] as int),
+                  title: Value(ex['title'] as String),
+                  amount: Value(ex['amount'] as int),
+                  expenseDate: Value(DateTime.fromMillisecondsSinceEpoch(ex['expense_date'] as int)),
+                  notes: Value(ex['notes'] as String?),
+                  createdAt: Value(DateTime.fromMillisecondsSinceEpoch(ex['created_at'] as int)),
+                )),
+          );
+        }
       });
 
+      if (expCatRows.isEmpty) {
+        await ensureDefaultExpenseCategories();
+      }
+
       final s = (data['app_settings'] as Map<String, dynamic>? ?? {});
+      final lastBackupMs = s['last_auto_backup_at'] as int?;
       await updateSettings(AppSettingsCompanion(
         baseCurrency: Value((s['base_currency'] as String?) ?? 'INR'),
         biometricLockEnabled: Value((s['biometric_lock_enabled'] as bool?) ?? true),
         privacyMaskEnabled: Value((s['privacy_mask_enabled'] as bool?) ?? false),
+        hideNetWorthByDefault: Value((s['hide_net_worth_by_default'] as bool?) ?? true),
+        hideExpensesByDefault: Value((s['hide_expenses_by_default'] as bool?) ?? false),
+        autoBackupEnabled: Value((s['auto_backup_enabled'] as bool?) ?? true),
+        lastAutoBackupAt: Value(
+          lastBackupMs == null ? null : DateTime.fromMillisecondsSinceEpoch(lastBackupMs),
+        ),
         onboardingCompleted: const Value(true),
       ));
     });
@@ -418,11 +636,14 @@ class AppDatabase extends _$AppDatabase {
 
   Future<void> wipeAllData() async {
     await transaction(() async {
+      await delete(expenses).go();
+      await delete(expenseCategories).go();
       await delete(snapshotEntries).go();
       await delete(snapshots).go();
       await delete(accounts).go();
       await delete(appSettings).go();
       await into(appSettings).insert(const AppSettingsCompanion(id: Value(1)));
     });
+    await ensureDefaultExpenseCategories();
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'data/app_database.dart';
@@ -71,6 +72,12 @@ class VaultLedgerApp extends ConsumerStatefulWidget {
 
 class _VaultLedgerAppState extends ConsumerState<VaultLedgerApp>
     with WidgetsBindingObserver {
+  static const idleLockTimeout = Duration(seconds: 30);
+
+  Timer? _idleTimer;
+  DateTime? _pausedAt;
+  bool _autoBackupAttempted = false;
+
   @override
   void initState() {
     super.initState();
@@ -79,19 +86,70 @@ class _VaultLedgerAppState extends ConsumerState<VaultLedgerApp>
 
   @override
   void dispose() {
+    _idleTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
+  void _lockApp() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    ref.read(isLockedProvider.notifier).state = true;
+    ref.read(netWorthPrivacyHiddenProvider.notifier).state = null;
+    ref.read(expensePrivacyHiddenProvider.notifier).state = null;
+  }
+
+  void _resetIdleTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    final settings = ref.read(settingsStreamProvider).valueOrNull;
+    final isLocked = ref.read(isLockedProvider);
+    if (settings != null &&
+        settings.onboardingCompleted &&
+        settings.biometricLockEnabled &&
+        !isLocked) {
+      _idleTimer = Timer(idleLockTimeout, () {
+        if (!mounted) return;
+        if (ref.read(biometricServiceProvider).isAuthenticating) {
+          _resetIdleTimer();
+          return;
+        }
+        _lockApp();
+      });
+    }
+  }
+
+  Future<void> _maybeRunWeeklyBackup(AppSetting settings) async {
+    try {
+      final db = ref.read(databaseProvider);
+      await ref.read(autoBackupServiceProvider).runIfDue(db, settings);
+    } catch (_) {
+      // Ignore if DB provider is mocked/unavailable (e.g. widget tests) or storage busy.
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final settings = ref.read(settingsStreamProvider).valueOrNull;
     if (state == AppLifecycleState.paused) {
       if (ref.read(biometricServiceProvider).isAuthenticating) return;
-      final settings = ref.read(settingsStreamProvider).valueOrNull;
-      if (settings != null &&
+      _pausedAt = DateTime.now();
+      _idleTimer?.cancel();
+      _idleTimer = null;
+    } else if (state == AppLifecycleState.resumed) {
+      final pausedAt = _pausedAt;
+      _pausedAt = null;
+      if (pausedAt != null &&
+          DateTime.now().difference(pausedAt) >= idleLockTimeout &&
+          settings != null &&
           settings.onboardingCompleted &&
           settings.biometricLockEnabled) {
-        ref.read(isLockedProvider.notifier).state = true;
+        _lockApp();
+      } else {
+        _resetIdleTimer();
+      }
+      if (settings != null) {
+        unawaited(_maybeRunWeeklyBackup(settings));
       }
     }
   }
@@ -101,20 +159,40 @@ class _VaultLedgerAppState extends ConsumerState<VaultLedgerApp>
     final settingsAsync = ref.watch(settingsStreamProvider);
     final isLocked = ref.watch(isLockedProvider);
 
-    return MaterialApp(
-      title: 'VaultLedger',
-      debugShowCheckedModeBanner: false,
-      theme: buildVaultLightTheme(),
-      darkTheme: buildVaultDarkTheme(),
-      themeMode: ThemeMode.system,
-      home: settingsAsync.when(
-        loading: () => const Scaffold(body: Center(child: CircularProgressIndicator())),
-        error: (e, _) => Scaffold(body: Center(child: Text('Error: $e'))),
-        data: (settings) {
-          if (!settings.onboardingCompleted) return const OnboardingScreen();
-          if (settings.biometricLockEnabled && isLocked) return const LockScreen();
-          return const HomeShell();
-        },
+    ref.listen<bool>(isLockedProvider, (prev, next) {
+      if (prev == true && !next) {
+        _resetIdleTimer();
+      } else if (next) {
+        _idleTimer?.cancel();
+        _idleTimer = null;
+      }
+    });
+
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _resetIdleTimer(),
+      onPointerMove: (_) => _resetIdleTimer(),
+      child: MaterialApp(
+        title: 'VaultLedger',
+        debugShowCheckedModeBanner: false,
+        theme: buildVaultLightTheme(),
+        darkTheme: buildVaultDarkTheme(),
+        themeMode: ThemeMode.system,
+        home: settingsAsync.when(
+          loading: () => const Scaffold(body: Center(child: CircularProgressIndicator())),
+          error: (e, _) => Scaffold(body: Center(child: Text('Error: $e'))),
+          data: (settings) {
+            if (!_autoBackupAttempted && settings.onboardingCompleted) {
+              _autoBackupAttempted = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) unawaited(_maybeRunWeeklyBackup(settings));
+              });
+            }
+            if (!settings.onboardingCompleted) return const OnboardingScreen();
+            if (settings.biometricLockEnabled && isLocked) return const LockScreen();
+            return const HomeShell();
+          },
+        ),
       ),
     );
   }

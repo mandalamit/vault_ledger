@@ -5,6 +5,7 @@ import '../data/app_database.dart';
 import '../providers/vault_providers.dart';
 import '../theme/app_theme.dart';
 import '../utils/money_formatter.dart';
+import '../widgets/passcode_pad.dart';
 
 class AccountsScreen extends ConsumerStatefulWidget {
   const AccountsScreen({super.key});
@@ -21,13 +22,36 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     final accounts = ref.watch(accountsStreamProvider).valueOrNull ?? const [];
     final balances = ref.watch(latestAccountBalancesProvider);
     final settings = ref.watch(settingsStreamProvider).valueOrNull;
-    final hide = ref.watch(privacyMaskSessionProvider) ?? settings?.privacyMaskEnabled ?? false;
+    final hide = ref.watch(netWorthPrivacyHiddenProvider) ?? settings?.hideNetWorthByDefault ?? true;
     final currency = CurrencySpec.fromCode(settings?.baseCurrency ?? 'INR');
 
     final filtered = accounts.where((a) => a.type == _selectedType && !a.isArchived).toList();
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Accounts')),
+      appBar: AppBar(
+        title: const Text('Accounts'),
+        actions: [
+          IconButton(
+            tooltip: hide ? 'Reveal Account Balances' : 'Hide Account Balances',
+            icon: Icon(hide ? Icons.visibility_off : Icons.visibility),
+            onPressed: () async {
+              if (!hide) {
+                ref.read(netWorthPrivacyHiddenProvider.notifier).state = true;
+                return;
+              }
+              final ok = await authenticateToReveal(
+                context,
+                bioService: ref.read(biometricServiceProvider),
+                passcodeService: ref.read(passcodeServiceProvider),
+                reason: 'Authenticate to reveal account balances',
+              );
+              if (ok && mounted) {
+                ref.read(netWorthPrivacyHiddenProvider.notifier).state = false;
+              }
+            },
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _openEditor(context),
         icon: const Icon(Icons.add),

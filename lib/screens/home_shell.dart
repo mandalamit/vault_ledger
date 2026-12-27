@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'accounts_screen.dart';
 import 'dashboard_screen.dart';
+import 'expenses_screen.dart';
 import 'settings_screen.dart';
 import 'snapshot_checkin_screen.dart';
 
@@ -12,13 +13,17 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell> {
-  int _index = 0;
+  int _index = 2;
 
   @override
   Widget build(BuildContext context) {
     final pages = [
-      DashboardScreen(onOpenCheckIn: () => setState(() => _index = 2)),
+      DashboardScreen(
+        onOpenCheckIn: () => setState(() => _index = 3),
+        onOpenExpenses: () => setState(() => _index = 2),
+      ),
       const AccountsScreen(),
+      const ExpensesScreen(),
       SnapshotCheckInScreen(onSaved: () => setState(() => _index = 0)),
       const SettingsScreen(),
     ];
@@ -38,6 +43,11 @@ class _HomeShellState extends State<HomeShell> {
             icon: Icon(Icons.account_balance_wallet_outlined),
             selectedIcon: Icon(Icons.account_balance_wallet),
             label: 'Accounts',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.receipt_long_outlined),
+            selectedIcon: Icon(Icons.receipt_long),
+            label: 'Expenses',
           ),
           NavigationDestination(
             icon: Icon(Icons.add_circle_outline),

@@ -6,10 +6,16 @@ import '../data/app_database.dart';
 import '../providers/vault_providers.dart';
 import '../theme/app_theme.dart';
 import '../utils/money_formatter.dart';
+import '../widgets/passcode_pad.dart';
 
 class DashboardScreen extends ConsumerStatefulWidget {
   final VoidCallback onOpenCheckIn;
-  const DashboardScreen({super.key, required this.onOpenCheckIn});
+  final VoidCallback? onOpenExpenses;
+  const DashboardScreen({
+    super.key,
+    required this.onOpenCheckIn,
+    this.onOpenExpenses,
+  });
 
   @override
   ConsumerState<DashboardScreen> createState() => _DashboardScreenState();
@@ -24,7 +30,32 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final snapsDesc = ref.watch(snapshotsStreamProvider).valueOrNull ?? const [];
     final accounts = ref.watch(accountsStreamProvider).valueOrNull ?? const [];
     final allEntries = ref.watch(entriesStreamProvider).valueOrNull ?? const [];
-    final hide = ref.watch(privacyMaskSessionProvider) ?? settings?.privacyMaskEnabled ?? false;
+    final allExpenses = ref.watch(expensesStreamProvider).valueOrNull ?? const [];
+    final expenseCategories = ref.watch(expenseCategoriesStreamProvider).valueOrNull ?? const [];
+    final hideNetWorth =
+        ref.watch(netWorthPrivacyHiddenProvider) ?? settings?.hideNetWorthByDefault ?? true;
+    final hideExpenses =
+        ref.watch(expensePrivacyHiddenProvider) ?? settings?.hideExpensesByDefault ?? false;
+
+    final now = DateTime.now();
+    final monthExpenses = allExpenses
+        .where((e) => e.expenseDate.year == now.year && e.expenseDate.month == now.month)
+        .toList();
+    final monthSpend = monthExpenses.fold<int>(0, (sum, e) => sum + e.amount);
+    final expCatById = {for (final c in expenseCategories) c.id: c};
+    final expCatTotals = <int, int>{};
+    for (final e in monthExpenses) {
+      expCatTotals[e.categoryId] = (expCatTotals[e.categoryId] ?? 0) + e.amount;
+    }
+    int? topExpCatId;
+    var topExpAmount = 0;
+    for (final entry in expCatTotals.entries) {
+      if (entry.value > topExpAmount) {
+        topExpAmount = entry.value;
+        topExpCatId = entry.key;
+      }
+    }
+    final topExpCatName = topExpCatId == null ? null : expCatById[topExpCatId]?.name;
 
     final currency = CurrencySpec.fromCode(settings?.baseCurrency ?? 'INR');
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -55,9 +86,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         title: const Text('VaultLedger'),
         actions: [
           IconButton(
-            tooltip: 'Toggle Privacy Mask',
-            icon: Icon(hide ? Icons.visibility_off : Icons.visibility),
-            onPressed: () => ref.read(privacyMaskSessionProvider.notifier).state = !hide,
+            tooltip: hideNetWorth ? 'Reveal Net Worth' : 'Hide Net Worth',
+            icon: Icon(hideNetWorth ? Icons.visibility_off : Icons.visibility),
+            onPressed: () async {
+              if (!hideNetWorth) {
+                ref.read(netWorthPrivacyHiddenProvider.notifier).state = true;
+                return;
+              }
+              final ok = await authenticateToReveal(
+                context,
+                bioService: ref.read(biometricServiceProvider),
+                passcodeService: ref.read(passcodeServiceProvider),
+                reason: 'Authenticate to reveal Net Worth',
+              );
+              if (ok && context.mounted) {
+                ref.read(netWorthPrivacyHiddenProvider.notifier).state = false;
+              }
+            },
           ),
         ],
       ),
@@ -78,7 +123,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  MoneyFormatter.format(activeValue, currency, hide: hide),
+                  MoneyFormatter.format(activeValue, currency, hide: hideNetWorth),
                   style: Theme.of(context)
                       .textTheme
                       .displaySmall
@@ -87,7 +132,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 if (delta != null && prevValue != null) ...[
                   const SizedBox(height: 6),
                   Text(
-                    '${MoneyFormatter.format(delta, currency, hide: hide, showSign: true)} (${MoneyFormatter.formatPercent(delta, prevValue, hide: hide)}) vs prior',
+                    '${MoneyFormatter.format(delta, currency, hide: hideNetWorth, showSign: true)} (${MoneyFormatter.formatPercent(delta, prevValue, hide: hideNetWorth)}) vs prior',
                     style: TextStyle(color: delta >= 0 ? emerald : coral, fontWeight: FontWeight.w600),
                   ),
                 ],
@@ -95,9 +140,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('Assets: ${MoneyFormatter.format(latest?.totalAssets ?? 0, currency, hide: hide)}',
+                    Text('Assets: ${MoneyFormatter.format(latest?.totalAssets ?? 0, currency, hide: hideNetWorth)}',
                         style: TextStyle(color: emerald, fontWeight: FontWeight.w600)),
-                    Text('Liabilities: ${MoneyFormatter.format(latest?.totalLiabilities ?? 0, currency, hide: hide)}',
+                    Text('Liabilities: ${MoneyFormatter.format(latest?.totalLiabilities ?? 0, currency, hide: hideNetWorth)}',
                         style: TextStyle(color: coral, fontWeight: FontWeight.w600)),
                   ],
                 ),
@@ -110,6 +155,45 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     label: const Text('Record Monthly Snapshot'),
                   ),
                 ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          VaultCard(
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${DateFormat('MMMM').format(now)} Expenses',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        MoneyFormatter.format(monthSpend, currency, hide: hideExpenses),
+                        style: Theme.of(context)
+                            .textTheme
+                            .headlineSmall
+                            ?.copyWith(fontWeight: FontWeight.bold),
+                      ),
+                      if (topExpCatName != null) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          'Top: $topExpCatName (${MoneyFormatter.format(topExpAmount, currency, hide: hideExpenses)})',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (widget.onOpenExpenses != null)
+                  OutlinedButton.icon(
+                    onPressed: widget.onOpenExpenses,
+                    icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                    label: const Text('Track'),
+                  ),
               ],
             ),
           ),
@@ -192,7 +276,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             CircleAvatar(radius: 5, backgroundColor: VaultColors.forCategory(e.key, dark)),
                             const SizedBox(width: 8),
                             Expanded(child: Text(e.key.replaceAll('_', ' '))),
-                            Text(MoneyFormatter.format(e.value, currency, hide: hide)),
+                            Text(MoneyFormatter.format(e.value, currency, hide: hideNetWorth)),
                           ],
                         ),
                       )),
@@ -208,11 +292,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 child: VaultCard(
                   padding: EdgeInsets.zero,
                   child: ListTile(
-                    onTap: () => _showSnapshotDetails(context, s, allEntries, accountById, currency, hide),
+                    onTap: () => _showSnapshotDetails(context, s, allEntries, accountById, currency, hideNetWorth),
                     title: Text(DateFormat('dd MMM yyyy').format(s.snapshotDate)),
-                    subtitle: Text(s.notes ?? 'Liquid: ${MoneyFormatter.format(s.liquidNetWorth, currency, hide: hide)}'),
+                    subtitle: Text(s.notes ?? 'Liquid: ${MoneyFormatter.format(s.liquidNetWorth, currency, hide: hideNetWorth)}'),
                     trailing: Text(
-                      MoneyFormatter.format(s.netWorth, currency, hide: hide),
+                      MoneyFormatter.format(s.netWorth, currency, hide: hideNetWorth),
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                   ),

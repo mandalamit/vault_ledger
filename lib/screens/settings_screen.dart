@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:drift/drift.dart' show Value;
 import 'package:file_picker/file_picker.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -9,6 +10,7 @@ import 'package:share_plus/share_plus.dart';
 import '../data/app_database.dart';
 import '../providers/vault_providers.dart';
 import '../security/backup_crypto.dart';
+import '../security/key_manager.dart';
 import '../utils/money_formatter.dart';
 import '../widgets/passcode_pad.dart';
 
@@ -56,14 +58,40 @@ class SettingsScreen extends ConsumerWidget {
               onTap: () => _changePasscode(context, ref),
             ),
           SwitchListTile(
-            title: const Text('Default Privacy Mask (••••••)'),
-            value: settings.privacyMaskEnabled,
-            onChanged: (v) {
-              ref.read(databaseProvider).updateSettings(
-                    AppSettingsCompanion(privacyMaskEnabled: Value(v)),
-                  );
-              ref.read(privacyMaskSessionProvider.notifier).state = v;
-            },
+            title: const Text('Hide Net Worth by Default (••••••)'),
+            subtitle: const Text('Requires authentication each time to reveal'),
+            value: settings.hideNetWorthByDefault,
+            onChanged: (v) => _toggleNetWorthPrivacyDefault(context, ref, v),
+          ),
+          SwitchListTile(
+            title: const Text('Hide Expenses by Default (••••••)'),
+            subtitle: const Text('Independent from Net Worth privacy'),
+            value: settings.hideExpensesByDefault,
+            onChanged: (v) => _toggleExpensePrivacyDefault(context, ref, v),
+          ),
+          const Divider(height: 32),
+          SwitchListTile(
+            title: const Text('Automatic Weekly Backup'),
+            subtitle: Text(
+              settings.lastAutoBackupAt == null
+                  ? 'Saves one encrypted local backup every 7 days'
+                  : 'Last backup: ${DateFormat('dd MMM yyyy, HH:mm').format(settings.lastAutoBackupAt!)}',
+            ),
+            value: settings.autoBackupEnabled,
+            onChanged: (v) => ref.read(databaseProvider).updateSettings(
+                  AppSettingsCompanion(autoBackupEnabled: Value(v)),
+                ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.backup_outlined),
+            title: const Text('Run Weekly Backup Now'),
+            subtitle: const Text('Replaces any previous auto-backup file'),
+            onTap: () => _runAutoBackupNow(context, ref),
+          ),
+          ListTile(
+            leading: const Icon(Icons.restore),
+            title: const Text('Restore Latest Auto Backup'),
+            onTap: () => _restoreLatestAutoBackup(context, ref),
           ),
           const Divider(height: 32),
           ListTile(
@@ -73,8 +101,13 @@ class SettingsScreen extends ConsumerWidget {
           ),
           ListTile(
             leading: const Icon(Icons.table_chart_outlined),
-            title: const Text('Export Plain CSV'),
+            title: const Text('Export Net Worth CSV'),
             onTap: () => _exportCsv(context, ref),
+          ),
+          ListTile(
+            leading: const Icon(Icons.receipt_long_outlined),
+            title: const Text('Export Expenses CSV'),
+            onTap: () => _exportExpensesCsv(context, ref),
           ),
           ListTile(
             leading: const Icon(Icons.file_upload),
@@ -179,15 +212,42 @@ class SettingsScreen extends ConsumerWidget {
     }
   }
 
+  Future<void> _exportExpensesCsv(BuildContext context, WidgetRef ref) async {
+    try {
+      final csv = await ref.read(databaseProvider).exportExpensesCsv();
+      if (!context.mounted) return;
+      await _shareExportFile(
+        context,
+        fileName: 'vaultledger_expenses.csv',
+        contents: csv,
+        mimeType: 'text/csv',
+        subject: 'VaultLedger Expenses CSV',
+      );
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to export expenses CSV: $e')),
+        );
+      }
+    }
+  }
+
   Future<void> _importEncrypted(BuildContext context, WidgetRef ref) async {
     final picked = await FilePicker.platform.pickFiles(type: FileType.any);
     final path = picked?.files.single.path;
     if (path == null || !context.mounted) return;
-    final pwd = await _askPassword(context, 'Enter Backup Password');
-    if (pwd == null) return;
     try {
       final content = await File(path).readAsString();
-      final map = await BackupCrypto.decryptJson(content, pwd);
+      final Map<String, dynamic> map;
+      if (BackupCrypto.isAutoBackupEnvelope(content)) {
+        final key = await KeyManager.getOrCreateAutoBackupKey();
+        map = await BackupCrypto.decryptAutoBackup(content, key);
+      } else {
+        if (!context.mounted) return;
+        final pwd = await _askPassword(context, 'Enter Backup Password');
+        if (pwd == null) return;
+        map = await BackupCrypto.decryptJson(content, pwd);
+      }
       await ref.read(databaseProvider).restoreFromRawMap(map);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -252,7 +312,96 @@ class SettingsScreen extends ConsumerWidget {
     );
     if (step2 == true) {
       await ref.read(passcodeServiceProvider).clearPasscode();
+      await ref.read(autoBackupServiceProvider).clearAll();
       await ref.read(databaseProvider).wipeAllData();
+    }
+  }
+
+  Future<void> _toggleNetWorthPrivacyDefault(
+    BuildContext context,
+    WidgetRef ref,
+    bool hideByDefault,
+  ) async {
+    if (!hideByDefault) {
+      final ok = await authenticateToReveal(
+        context,
+        bioService: ref.read(biometricServiceProvider),
+        passcodeService: ref.read(passcodeServiceProvider),
+        reason: 'Authenticate to show Net Worth by default',
+      );
+      if (!ok) return;
+    }
+    await ref.read(databaseProvider).updateSettings(
+          AppSettingsCompanion(hideNetWorthByDefault: Value(hideByDefault)),
+        );
+    ref.read(netWorthPrivacyHiddenProvider.notifier).state = hideByDefault;
+  }
+
+  Future<void> _toggleExpensePrivacyDefault(
+    BuildContext context,
+    WidgetRef ref,
+    bool hideByDefault,
+  ) async {
+    if (!hideByDefault) {
+      final ok = await authenticateToReveal(
+        context,
+        bioService: ref.read(biometricServiceProvider),
+        passcodeService: ref.read(passcodeServiceProvider),
+        reason: 'Authenticate to show Expenses by default',
+      );
+      if (!ok) return;
+    }
+    await ref.read(databaseProvider).updateSettings(
+          AppSettingsCompanion(hideExpensesByDefault: Value(hideByDefault)),
+        );
+    ref.read(expensePrivacyHiddenProvider.notifier).state = hideByDefault;
+  }
+
+  Future<void> _runAutoBackupNow(BuildContext context, WidgetRef ref) async {
+    try {
+      final file = await ref
+          .read(autoBackupServiceProvider)
+          .runBackup(ref.read(databaseProvider));
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved weekly backup: ${p.basename(file.path)}')),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Auto-backup failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _restoreLatestAutoBackup(BuildContext context, WidgetRef ref) async {
+    try {
+      final file = await ref.read(autoBackupServiceProvider).getLatestBackupFile();
+      if (file == null) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('No automatic backup found yet.')),
+          );
+        }
+        return;
+      }
+      final content = await file.readAsString();
+      final key = await KeyManager.getOrCreateAutoBackupKey();
+      final map = await BackupCrypto.decryptAutoBackup(content, key);
+      await ref.read(databaseProvider).restoreFromRawMap(map);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Restored ${p.basename(file.path)}')),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to restore auto-backup: $e')),
+        );
+      }
     }
   }
 

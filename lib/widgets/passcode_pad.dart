@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import '../security/biometric_service.dart';
 import '../security/passcode_service.dart';
 
 class PasscodePad extends StatelessWidget {
@@ -324,4 +325,36 @@ class _VerifyPasscodeSheetState extends State<_VerifyPasscodeSheet> {
       ),
     );
   }
+}
+
+Future<bool> authenticateToReveal(
+  BuildContext context, {
+  required BiometricService bioService,
+  required PasscodeService passcodeService,
+  String reason = 'Authenticate to reveal hidden amounts',
+}) async {
+  final deviceSupported = await bioService.isDeviceSupported();
+  if (deviceSupported) {
+    final bioOk = await bioService.authenticate(reason: reason);
+    if (bioOk) return true;
+  }
+
+  final hasPasscode = await passcodeService.hasPasscode();
+  if (hasPasscode && context.mounted) {
+    return showVerifyPasscodeSheet(
+      context,
+      passcodeService,
+      title: 'Authenticate to Reveal',
+    );
+  }
+
+  if (!deviceSupported && !hasPasscode && context.mounted) {
+    return showSetPasscodeSheet(
+      context,
+      passcodeService,
+      title: 'Set Passcode to Protect Privacy',
+    );
+  }
+
+  return false;
 }
